@@ -33,9 +33,7 @@
 mod error;
 
 use anyhow::anyhow;
-use std::{
-    collections::HashMap, convert::TryInto, str::FromStr, time::SystemTime,
-};
+use std::{convert::TryInto, str::FromStr, time::SystemTime};
 
 pub use http::request::Parts;
 use http::{header::CACHE_CONTROL, request};
@@ -131,12 +129,14 @@ impl Middleware for SurfMiddleware<'_> {
         let url = self.req.url().clone();
         let mut res =
             self.next.run(self.req.clone(), self.client.clone()).await?;
-        let mut headers = HashMap::new();
-        for header in res.iter() {
-            headers.insert(
-                header.0.as_str().to_owned(),
-                header.1.as_str().to_owned(),
-            );
+        let mut headers = http::HeaderMap::new();
+        for (name, values) in res.iter() {
+            for value in values {
+                headers.append(
+                    http::header::HeaderName::from_str(name.as_str())?,
+                    http::HeaderValue::from_str(value.as_str())?,
+                );
+            }
         }
         let status = res.status().into();
         let version = res.version().unwrap_or(Version::Http1_1);
@@ -172,10 +172,9 @@ impl<T: CacheManager> surf::middleware::Middleware for Cache<T> {
             let res =
                 self.0.run(middleware).await.map_err(to_http_types_error)?;
             let mut converted = Response::new(StatusCode::Ok);
-            for header in &res.headers {
-                let val =
-                    HeaderValue::from_bytes(header.1.as_bytes().to_vec())?;
-                converted.insert_header(header.0.as_str(), val);
+            for (name, value) in &res.headers {
+                let val = HeaderValue::from_bytes(value.as_bytes().to_vec())?;
+                converted.append_header(name.as_str(), val);
             }
             converted.set_status(res.status.try_into()?);
             converted.set_version(Some(res.version.into()));

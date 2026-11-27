@@ -32,15 +32,16 @@ mod error;
 mod managers;
 
 use std::{
-    collections::HashMap,
     convert::TryFrom,
     fmt::{self, Debug},
-    str::FromStr,
     sync::Arc,
     time::SystemTime,
 };
 
-use http::{header::CACHE_CONTROL, request, response, StatusCode};
+use http::{
+    header::{HeaderName, HeaderValue, CACHE_CONTROL},
+    request, response, HeaderMap, StatusCode,
+};
 use http_cache_semantics::{AfterResponse, BeforeRequest, CachePolicy};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -83,6 +84,52 @@ impl fmt::Display for HitOrMiss {
     }
 }
 
+impl HitOrMiss {
+    fn header_value(self) -> HeaderValue {
+        HeaderValue::from_static(match self {
+            Self::HIT => "HIT",
+            Self::MISS => "MISS",
+        })
+    }
+}
+
+/// Serde for [`HttpResponse::headers`]: a list of (name, value bytes) pairs, so a
+/// repeated header keeps every value in order and a value need not be text.
+mod header_map {
+    use super::{HeaderMap, HeaderName, HeaderValue};
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(
+        headers: &HeaderMap,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        // Collected first: bincode needs the length, which the iterator does not give.
+        let pairs: Vec<(&str, &[u8])> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_bytes()))
+            .collect();
+        serializer.collect_seq(pairs)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<HeaderMap, D::Error> {
+        let pairs = Vec::<(String, Vec<u8>)>::deserialize(deserializer)?;
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers
+                .try_append(
+                    HeaderName::from_bytes(name.as_bytes())
+                        .map_err(D::Error::custom)?,
+                    HeaderValue::from_bytes(&value)
+                        .map_err(D::Error::custom)?,
+                )
+                .map_err(D::Error::custom)?;
+        }
+        Ok(headers)
+    }
+}
+
 /// Represents an HTTP version
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
@@ -121,8 +168,9 @@ impl fmt::Display for HttpVersion {
 pub struct HttpResponse {
     /// HTTP response body
     pub body: Vec<u8>,
-    /// HTTP response headers
-    pub headers: HashMap<String, String>,
+    /// HTTP response headers, every value of a repeated header in order, as bytes
+    #[serde(with = "header_map")]
+    pub headers: HeaderMap,
     /// HTTP response status code
     pub status: u16,
     /// HTTP response url
@@ -136,15 +184,7 @@ impl HttpResponse {
     pub fn parts(&self) -> Result<response::Parts> {
         let mut converted =
             response::Builder::new().status(self.status).body(())?;
-        {
-            let headers = converted.headers_mut();
-            for header in &self.headers {
-                headers.insert(
-                    http::header::HeaderName::from_str(header.0.as_str())?,
-                    http::HeaderValue::from_str(header.1.as_str())?,
-                );
-            }
-        }
+        *converted.headers_mut() = self.headers.clone();
         Ok(converted.into_parts().0)
     }
 
@@ -152,7 +192,7 @@ impl HttpResponse {
     #[must_use]
     pub fn warning_code(&self) -> Option<usize> {
         self.headers.get("warning").and_then(|hdr| {
-            hdr.as_str().chars().take(3).collect::<String>().parse().ok()
+            hdr.to_str().ok()?.chars().take(3).collect::<String>().parse().ok()
         })
     }
 
@@ -167,16 +207,16 @@ impl HttpResponse {
         // warn-text  = quoted-string
         // warn-date  = <"> HTTP-date <">
         // (https://tools.ietf.org/html/rfc2616#section-14.46)
-        self.headers.insert(
-            "warning".to_string(),
-            format!(
-                "{} {} {:?} \"{}\"",
-                code,
-                url.host().expect("Invalid URL"),
-                message,
-                httpdate::fmt_http_date(SystemTime::now())
-            ),
+        let warning = format!(
+            "{} {} {:?} \"{}\"",
+            code,
+            url.host().expect("Invalid URL"),
+            message,
+            httpdate::fmt_http_date(SystemTime::now())
         );
+        if let Ok(warning) = HeaderValue::from_str(&warning) {
+            self.headers.insert("warning", warning);
+        }
     }
 
     /// Removes a warning header from a response
@@ -184,13 +224,25 @@ impl HttpResponse {
         self.headers.remove("warning");
     }
 
-    /// Update the headers from `http::response::Parts`
+    /// Update the headers from `http::response::Parts`: each header it holds
+    /// replaces the one stored, every value of it kept. The parts come from the
+    /// policy, which keeps only the last value of a repeated header, so a
+    /// header they hold once, with the last value stored, keeps every stored
+    /// value.
     pub fn update_headers(&mut self, parts: &response::Parts) -> Result<()> {
-        for header in parts.headers.iter() {
-            self.headers.insert(
-                header.0.as_str().to_string(),
-                header.1.to_str()?.to_string(),
-            );
+        for name in parts.headers.keys() {
+            let new: Vec<_> = parts.headers.get_all(name).iter().collect();
+            let stored: Vec<_> = self.headers.get_all(name).iter().collect();
+            if new.len() == 1
+                && stored.len() > 1
+                && stored.last() == new.first()
+            {
+                continue;
+            }
+            self.headers.remove(name);
+            for value in parts.headers.get_all(name) {
+                self.headers.append(name.clone(), value.clone());
+            }
         }
         Ok(())
     }
@@ -198,19 +250,21 @@ impl HttpResponse {
     /// Checks if the Cache-Control header contains the must-revalidate directive
     #[must_use]
     pub fn must_revalidate(&self) -> bool {
-        self.headers.get(CACHE_CONTROL.as_str()).is_some_and(|val| {
-            val.as_str().to_lowercase().contains("must-revalidate")
+        self.headers.get_all(CACHE_CONTROL).iter().any(|val| {
+            String::from_utf8_lossy(val.as_bytes())
+                .to_lowercase()
+                .contains("must-revalidate")
         })
     }
 
     /// Adds the custom `x-cache` header to the response
     pub fn cache_status(&mut self, hit_or_miss: HitOrMiss) {
-        self.headers.insert(XCACHE.to_string(), hit_or_miss.to_string());
+        self.headers.insert(XCACHE, hit_or_miss.header_value());
     }
 
     /// Adds the custom `x-cache-lookup` header to the response
     pub fn cache_lookup_status(&mut self, hit_or_miss: HitOrMiss) {
-        self.headers.insert(XCACHELOOKUP.to_string(), hit_or_miss.to_string());
+        self.headers.insert(XCACHELOOKUP, hit_or_miss.header_value());
     }
 }
 
@@ -572,7 +626,7 @@ impl<T: CacheManager> HttpCache<T> {
                     // ENOTCACHED
                     let mut res = HttpResponse {
                         body: b"GatewayTimeout".to_vec(),
-                        headers: HashMap::default(),
+                        headers: HeaderMap::default(),
                         status: 504,
                         url: middleware.url()?,
                         version: HttpVersion::Http11,

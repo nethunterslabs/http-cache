@@ -6,7 +6,7 @@ use http::{header::CACHE_CONTROL, StatusCode};
 use http_cache_semantics::CacheOptions;
 use url::Url;
 
-use std::{collections::HashMap, str::FromStr};
+use std::str::FromStr;
 
 const GET: &str = "GET";
 const TEST_BODY: &[u8] = b"test";
@@ -67,7 +67,7 @@ fn response_methods_work() -> Result<()> {
     let url = Url::from_str("http://example.com")?;
     let mut res = HttpResponse {
         body: TEST_BODY.to_vec(),
-        headers: HashMap::default(),
+        headers: http::HeaderMap::default(),
         status: 200,
         url: url.clone(),
         version: HttpVersion::Http11,
@@ -92,6 +92,83 @@ fn response_methods_work() -> Result<()> {
     res.headers.remove(CACHE_CONTROL.as_str());
     assert!(!res.must_revalidate());
     Ok(())
+}
+
+/// A response with two `set-cookie` lines, a split `vary` and a value that is
+/// not ASCII, as an origin may send them.
+fn repeated_headers() -> HttpResponse {
+    let mut headers = http::HeaderMap::new();
+    for (name, value) in [
+        ("set-cookie", &b"a=1"[..]),
+        ("vary", b"Accept"),
+        ("set-cookie", b"b=2"),
+        ("vary", b"Accept-Encoding"),
+        ("x-note", "caf\u{e9}".as_bytes()),
+    ] {
+        headers.append(name, http::HeaderValue::from_bytes(value).unwrap());
+    }
+    HttpResponse {
+        body: TEST_BODY.to_vec(),
+        headers,
+        status: 200,
+        url: Url::from_str("http://example.com").unwrap(),
+        version: HttpVersion::Http11,
+    }
+}
+
+fn values<'a>(headers: &'a http::HeaderMap, name: &str) -> Vec<&'a [u8]> {
+    headers.get_all(name).iter().map(http::HeaderValue::as_bytes).collect()
+}
+
+#[test]
+fn every_header_value_is_kept_in_order_as_bytes() -> Result<()> {
+    let res = repeated_headers();
+    let parts = res.parts()?;
+    assert_eq!(values(&parts.headers, "set-cookie"), [b"a=1", b"b=2"]);
+    assert_eq!(
+        values(&parts.headers, "vary"),
+        [&b"Accept"[..], b"Accept-Encoding"]
+    );
+    assert_eq!(values(&parts.headers, "x-note"), ["caf\u{e9}".as_bytes()]);
+    Ok(())
+}
+
+#[test]
+fn update_headers_replaces_every_value_of_a_header() -> Result<()> {
+    let mut res = repeated_headers();
+    let parts = http::Response::builder()
+        .header("set-cookie", "c=3")
+        .header("x-new", "1")
+        .header("x-new", "2")
+        .body(())?
+        .into_parts()
+        .0;
+    res.update_headers(&parts)?;
+    assert_eq!(values(&res.headers, "set-cookie"), [b"c=3"]);
+    assert_eq!(values(&res.headers, "x-new"), [b"1", b"2"]);
+    assert_eq!(values(&res.headers, "vary").len(), 2);
+    // The policy's copy of a stored response keeps a repeated header's last
+    // value only; that leaves every stored value as it was.
+    let parts = http::Response::builder()
+        .header("vary", "Accept-Encoding")
+        .body(())?
+        .into_parts()
+        .0;
+    res.update_headers(&parts)?;
+    assert_eq!(
+        values(&res.headers, "vary"),
+        [&b"Accept"[..], b"Accept-Encoding"]
+    );
+    Ok(())
+}
+
+#[test]
+fn must_revalidate_reads_every_cache_control_line() {
+    let mut res = repeated_headers();
+    res.headers.append(CACHE_CONTROL, "max-age=60".parse().unwrap());
+    assert!(!res.must_revalidate());
+    res.headers.append(CACHE_CONTROL, "must-revalidate".parse().unwrap());
+    assert!(res.must_revalidate());
 }
 
 #[test]
@@ -219,6 +296,68 @@ mod with_cacache {
         let data = manager.get(&format!("{}:{}", GET, &url)).await?;
         assert!(data.is_none());
         std::fs::remove_dir_all("./http-cacache-test")?;
+        Ok(())
+    }
+
+    #[async_test]
+    async fn cacache_keeps_every_header_value() -> Result<()> {
+        let path = "./http-cacache-test-repeated";
+        let manager = CACacheManager::new(path.into(), true);
+        let http_res = repeated_headers();
+        let req = http::Request::get("http://example.com").body(())?;
+        let policy = CachePolicy::new(&req, &http_res.parts()?);
+        manager.put("key".into(), http_res.clone(), policy).await?;
+        let (stored, _) = manager.get("key").await?.unwrap();
+        assert_eq!(stored.headers, http_res.headers);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    /// The entry as the fork wrote it before headers kept every value.
+    #[derive(serde::Serialize)]
+    struct OldResponse {
+        body: Vec<u8>,
+        headers: std::collections::HashMap<String, String>,
+        status: u16,
+        url: Url,
+        version: HttpVersion,
+    }
+
+    #[derive(serde::Serialize)]
+    struct OldStore {
+        response: OldResponse,
+        policy: CachePolicy,
+    }
+
+    #[async_test]
+    async fn an_entry_in_the_old_format_is_a_miss_and_is_replaced() -> Result<()>
+    {
+        let path = "./http-cacache-test-old";
+        let manager = CACacheManager::new(path.into(), true);
+        let req = http::Request::get("http://example.com").body(())?;
+        let res = http::Response::builder()
+            .header(CACHE_CONTROL, "max-age=60")
+            .body(())?;
+        let policy = CachePolicy::new(&req, &res);
+        let old = OldStore {
+            response: OldResponse {
+                body: TEST_BODY.to_vec(),
+                headers: [("set-cookie".to_string(), "b=2".to_string())].into(),
+                status: 200,
+                url: Url::parse("http://example.com")?,
+                version: HttpVersion::Http11,
+            },
+            policy: policy.clone(),
+        };
+        cacache::write(path, "key", bincode::serialize(&old)?).await?;
+        assert!(manager.get("key").await?.is_none());
+        // Nor does an entry that does not read after the marker fail the fetch.
+        cacache::write(path, "bad", b"HCACHE02\xff").await?;
+        assert!(manager.get("bad").await?.is_none());
+        manager.put("key".into(), repeated_headers(), policy).await?;
+        let (stored, _) = manager.get("key").await?.unwrap();
+        assert_eq!(values(&stored.headers, "set-cookie"), [b"a=1", b"b=2"]);
+        std::fs::remove_dir_all(path)?;
         Ok(())
     }
 }

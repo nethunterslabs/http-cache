@@ -20,6 +20,12 @@ impl std::fmt::Debug for CACacheManager {
     }
 }
 
+/// Leads every entry written since headers keep every value. An entry without
+/// it, or one that does not read, is a miss and is replaced by the next store.
+/// Read as an older entry's body length these bytes are far past any body, so
+/// no older entry starts with them.
+const FORMAT: &[u8; 8] = b"HCACHE02";
+
 #[derive(Debug, Deserialize, Serialize)]
 struct Store {
     response: HttpResponse,
@@ -50,7 +56,13 @@ impl CacheManager for CACacheManager {
         cache_key: &str,
     ) -> Result<Option<(HttpResponse, CachePolicy)>> {
         let store: Store = match cacache::read(&self.path, cache_key).await {
-            Ok(d) => bincode::deserialize(&d)?,
+            Ok(d) => match d
+                .strip_prefix(FORMAT)
+                .and_then(|d| bincode::deserialize(d).ok())
+            {
+                Some(store) => store,
+                None => return Ok(None),
+            },
             Err(_e) => {
                 return Ok(None);
             }
@@ -65,7 +77,8 @@ impl CacheManager for CACacheManager {
         policy: CachePolicy,
     ) -> Result<HttpResponse> {
         let data = Store { response, policy };
-        let bytes = bincode::serialize(&data)?;
+        let mut bytes = FORMAT.to_vec();
+        bincode::serialize_into(&mut bytes, &data)?;
         cacache::write(&self.path, cache_key, bytes).await?;
         Ok(data.response)
     }

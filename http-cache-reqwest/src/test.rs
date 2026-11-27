@@ -423,3 +423,90 @@ async fn delete_after_non_get_head_method_request() -> Result<()> {
 
     Ok(())
 }
+
+/// Upstream issues 119 and 156: a miss and a hit both return every value of a
+/// repeated header in order, and a value that is not ASCII does not fail the
+/// fetch.
+#[tokio::test]
+async fn every_value_of_a_repeated_header_is_kept() -> Result<()> {
+    let mock_server = MockServer::start().await;
+    let mut template = ResponseTemplate::new(200)
+        .insert_header("cache-control", CACHEABLE_PUBLIC)
+        .insert_header(
+            "x-note",
+            http::HeaderValue::from_bytes("caf\u{e9}".as_bytes())?,
+        )
+        .set_body_bytes(TEST_BODY);
+    for (name, value) in [
+        ("set-cookie", "a=1"),
+        ("vary", "Prefer"),
+        ("set-cookie", "b=2"),
+        ("vary", "Accept"),
+        ("vary", "Accept-Language"),
+    ] {
+        template = template.append_header(name, value);
+    }
+    let m = Mock::given(method(GET)).respond_with(template).expect(1);
+    let _mock_guard = mock_server.register_as_scoped(m).await;
+    let url = format!("{}/", &mock_server.uri());
+    let client = ClientBuilder::new(Client::new())
+        .with(Cache(HttpCache {
+            mode: CacheMode::Default,
+            manager: MokaManager::default(),
+            options: HttpCacheOptions::default(),
+        }))
+        .build();
+    for hit in ["MISS", "HIT"] {
+        let res = client.get(url.clone()).send().await?;
+        let values = |name: &str| -> Vec<Vec<u8>> {
+            res.headers()
+                .get_all(name)
+                .iter()
+                .map(|v| v.as_bytes().to_vec())
+                .collect()
+        };
+        assert_eq!(res.headers()[XCACHE], hit);
+        assert_eq!(values("set-cookie"), [b"a=1".to_vec(), b"b=2".to_vec()]);
+        assert_eq!(
+            values("vary"),
+            [
+                b"Prefer".to_vec(),
+                b"Accept".to_vec(),
+                b"Accept-Language".to_vec()
+            ]
+        );
+        assert_eq!(values("x-note"), ["caf\u{e9}".as_bytes().to_vec()]);
+        assert_eq!(res.bytes().await?, TEST_BODY);
+    }
+    Ok(())
+}
+
+/// Upstream PR 157: revalidating does not repeat a request header the request
+/// already carries. The fork already inserted; this keeps it so.
+#[tokio::test]
+async fn revalidation_does_not_repeat_a_request_header() -> Result<()> {
+    let mock_server = MockServer::start().await;
+    let m = Mock::given(method(GET))
+        .and(wiremock::matchers::header("x-test", "test"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("cache-control", "max-age=0")
+                .set_body_bytes("ok"),
+        )
+        .expect(2);
+    let _mock_guard = mock_server.register_as_scoped(m).await;
+    let url = format!("{}/", &mock_server.uri());
+    let client = ClientBuilder::new(Client::new())
+        .with(Cache(HttpCache {
+            mode: CacheMode::Default,
+            manager: MokaManager::default(),
+            options: HttpCacheOptions::default(),
+        }))
+        .build();
+    for _ in 0..2 {
+        let res =
+            client.get(url.clone()).header("x-test", "test").send().await?;
+        assert_eq!(res.text().await?, "ok");
+    }
+    Ok(())
+}

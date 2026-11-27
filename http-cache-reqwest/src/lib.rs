@@ -53,17 +53,12 @@ use anyhow::anyhow;
 pub use error::BadRequest;
 
 use std::{
-    collections::HashMap,
     convert::{TryFrom, TryInto},
-    str::FromStr,
     time::SystemTime,
 };
 
 pub use http::request::Parts;
-use http::{
-    header::{HeaderName, CACHE_CONTROL},
-    Extensions, HeaderValue, Method,
-};
+use http::{header::CACHE_CONTROL, Extensions, HeaderValue, Method};
 use http_cache::{
     BoxError, HitOrMiss, Middleware, Result, XCACHE, XCACHELOOKUP,
 };
@@ -159,13 +154,7 @@ impl Middleware for ReqwestMiddleware<'_> {
             Ok(r) => r,
             Err(e) => return Err(Box::new(e)),
         };
-        let mut headers = HashMap::new();
-        for header in res.headers() {
-            headers.insert(
-                header.0.as_str().to_owned(),
-                header.1.to_str()?.to_owned(),
-            );
-        }
+        let headers = res.headers().clone();
         let url = res.url().clone();
         let status = res.status().into();
         let version = res.version();
@@ -191,12 +180,7 @@ fn convert_response(response: HttpResponse) -> anyhow::Result<Response> {
         .url(response.url)
         .version(response.version.into())
         .body(response.body)?;
-    for header in response.headers {
-        ret_res.headers_mut().insert(
-            HeaderName::from_str(header.0.clone().as_str())?,
-            HeaderValue::from_str(header.1.clone().as_str())?,
-        );
-    }
+    *ret_res.headers_mut() = response.headers;
     Ok(Response::from(ret_res))
 }
 
